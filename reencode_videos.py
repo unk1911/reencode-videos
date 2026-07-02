@@ -10,6 +10,7 @@ alongside the untouched original): .MXF -> .mp4 (H.264 NVENC) and .CR3 -> .jpg
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,34 @@ CONVERT_TMP_MARKER = "_converting_tmp"
 # NVENC H.264 quality for MXF->MP4. Lower = better/bigger; 20 is visually high
 # quality at 4K. H.264 8-bit 4:2:0 is chosen for maximum playback compatibility.
 H264_CONVERT_CQ = 20
+
+# --tidy: auto-massage a clumsy phone clip into a smaller/tighter sibling. Like
+# --convert, it writes a NEW file (NAME_tidy.mp4) and never touches the original,
+# because tidy is content-destructive (cuts frames, changes timing) and cannot be
+# undone. All cleanup is done with plain ffmpeg filters — no ML in v1.
+TIDY_SUFFIX = "_tidy"
+TIDY_TMP_MARKER = "_tidy_tmp"
+TIDY_VIDEO_EXTS = (".mp4", ".mov")
+# Seconds of padding kept on each side of a kept (non-silent) span so cutting
+# dead air never clips the start/end of a word.
+SILENCE_PAD = 0.2
+# Pluggable "look" presets dropped into the filter chain. Each value is a list of
+# ffmpeg video filters. Adding a new look is just adding a filter-string list.
+# This is the "artsy-edge" slot; default is "pop" (see --look).
+LOOK_FILTERS = {
+    "none": [],
+    # Punch up flat phone footage: more contrast/saturation + a light sharpen.
+    "pop": ["eq=contrast=1.1:saturation=1.25", "unsharp=5:5:0.6"],
+    # Ink/cartoon line-art. Strong, obvious stylization.
+    "edge": ["edgedetect=mode=colormix"],
+    # Cinematic: paint letterbox bars over the top/bottom + a soft vignette.
+    # drawbox avoids any aspect-ratio math, so it works on any input size.
+    "cinematic": [
+        "drawbox=y=0:w=iw:h=ih*0.12:color=black:t=fill",
+        "drawbox=y=ih*0.88:w=iw:h=ih*0.12:color=black:t=fill",
+        "vignette",
+    ],
+}
 
 
 def find_candidates(directory: Path, recursive: bool, min_size_mb: int) -> list[Path]:
@@ -489,6 +518,368 @@ def run_convert_mode(target: Path, args) -> None:
     print(f"Done. Converted: {converted}  Skipped: {skipped}  Errors: {errors}")
 
 
+def media_duration(path: Path) -> float | None:
+    """Total duration in seconds of the file, or None if undetermined."""
+    cmd = [
+        FFPROBE, "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        return None
+
+
+def parse_silence_intervals(stderr: str) -> list[list]:
+    """Parse ffmpeg silencedetect stderr into silence ranges [[start, end], ...].
+    An end of None means the silence runs to end-of-file (no matching end line)."""
+    ranges: list[list] = []
+    cur = None
+    for line in stderr.splitlines():
+        m = re.search(r"silence_start:\s*([-\d.]+)", line)
+        if m:
+            cur = [float(m.group(1)), None]
+            ranges.append(cur)
+            continue
+        m = re.search(r"silence_end:\s*([-\d.]+)", line)
+        if m and cur is not None:
+            cur[1] = float(m.group(1))
+            cur = None
+    return ranges
+
+
+def parse_cropdetect(stderr: str) -> str | None:
+    """Return the last crop=W:H:X:Y that cropdetect settled on, or None."""
+    matches = re.findall(r"crop=(\d+:\d+:\d+:\d+)", stderr)
+    return matches[-1] if matches else None
+
+
+def compute_keep_intervals(silence_ranges: list[list], duration: float,
+                           pad: float) -> list[tuple] | None:
+    """Turn silence ranges into the (start, end) spans worth KEEPING.
+
+    ── ML seam ──────────────────────────────────────────────────────────────
+    This is the one place a smarter "what's worth keeping" model would plug in.
+    Today the keep-spans are simply the complement of detected silence. A future
+    ML highlight/boredom detector would return its own list of (start, end)
+    spans with this same signature, and everything downstream (the select/
+    aselect filtergraph, the encode) stays exactly the same.
+    ───────────────────────────────────────────────────────────────────────────
+
+    Returns None when there is nothing to cut (no silence, silence covers the
+    whole clip, or the padded keeps already span the entire file) — callers then
+    keep the clip whole rather than emit an empty/near-empty file."""
+    if not silence_ranges:
+        return None
+    keeps = []
+    prev_end = 0.0
+    for start, end in silence_ranges:
+        if start > prev_end:
+            keeps.append([prev_end, start])
+        prev_end = end if end is not None else duration
+    if prev_end < duration:
+        keeps.append([prev_end, duration])
+
+    # Pad each keep outward (so words aren't clipped), clamp, then merge overlaps.
+    padded = [[max(0.0, a - pad), min(duration, b + pad)] for a, b in keeps]
+    merged: list[list] = []
+    for iv in sorted(padded):
+        if merged and iv[0] <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], iv[1])
+        else:
+            merged.append(iv)
+
+    if not merged:
+        return None
+    if len(merged) == 1 and merged[0][0] <= 0.0 and merged[0][1] >= duration:
+        return None
+    return [(round(a, 3), round(b, 3)) for a, b in merged]
+
+
+def analyze_tidy(path: Path, args) -> tuple:
+    """Single decode-only pass that feeds the encode: run cropdetect and/or
+    silencedetect on the source and parse their stderr. Mirrors the 2-pass
+    detect->encode structure used for vidstab in reencode().
+
+    Returns (crop_str_or_None, keep_intervals_or_None, notes)."""
+    notes: list[str] = []
+    want_crop = args.auto_crop
+    want_silence = args.cut_silence
+    if want_silence and not audio_channel_counts(path):
+        notes.append("no audio track — cannot cut silence")
+        want_silence = False
+    if not want_crop and not want_silence:
+        return None, None, notes
+
+    vf = ["cropdetect"] if want_crop else []
+    af = ([f"silencedetect=noise={args.silence_thresh}dB:d={args.silence_min}"]
+          if want_silence else [])
+    cmd = [FFMPEG, "-hide_banner", "-i", str(path)]
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
+    if af:
+        cmd += ["-af", ",".join(af)]
+    cmd += ["-f", "null", "-"]
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        notes.append(f"analysis pass failed: {result.stderr.strip().splitlines()[-1:]}")
+        return None, None, notes
+
+    crop = parse_cropdetect(result.stderr) if want_crop else None
+    keep = None
+    if want_silence:
+        duration = media_duration(path)
+        if duration:
+            keep = compute_keep_intervals(
+                parse_silence_intervals(result.stderr), duration, SILENCE_PAD)
+        if keep is None:
+            notes.append("no dead air to cut")
+    return crop, keep, notes
+
+
+def atempo_chain(speed: float) -> list[str]:
+    """atempo only accepts 0.5–2.0 per instance; chain factors for anything
+    outside that so audio speed always matches the video speed."""
+    factors = []
+    s = speed
+    while s > 2.0:
+        factors.append(2.0)
+        s /= 2.0
+    while s < 0.5:
+        factors.append(0.5)
+        s /= 0.5
+    factors.append(s)
+    return [f"atempo={f:g}" for f in factors]
+
+
+def build_tidy_filtergraph(path: Path, keep_intervals, crop, args) -> tuple:
+    """Assemble the -filter_complex for the encode pass, keeping video and audio
+    locked in sync. The dead-air cut drives BOTH streams from the SAME keep
+    intervals (select/aselect) rather than using silenceremove (audio-only, would
+    desync). Returns (filter_complex_or_None, video_map, audio_map,
+    audio_extra_args, description_of_ops)."""
+    has_audio = bool(audio_channel_counts(path))
+    speed = args.speed
+    ops = []
+
+    interval_expr = None
+    if keep_intervals:
+        interval_expr = "+".join(f"between(t,{s},{e})" for s, e in keep_intervals)
+
+    # ── video chain ──
+    vf = []
+    if interval_expr:
+        vf.append(f"select='{interval_expr}'")
+        # Close the removed dead-air gaps into a contiguous constant-rate stream
+        # NOW, before mpdecimate, so the video length equals the aselect'd audio.
+        vf.append("setpts=N/FRAME_RATE/TB")
+        ops.append(f"cut dead air ({len(keep_intervals)} span(s) kept)")
+    if args.drop_dupes:
+        # Drop near-duplicate frames AFTER the gap-closing setpts. Paired with
+        # -fps_mode vfr on output (see tidy_file): dropped frames leave their
+        # timestamps in place so the video duration is preserved and stays synced
+        # with the audio, rather than collapsing shorter (which desyncs).
+        vf.append("mpdecimate")
+        ops.append("drop dup frames")
+    if crop:
+        vf.append(f"crop={crop}")
+        ops.append(f"crop {crop}")
+    if speed != 1.0:
+        vf.append(f"setpts=PTS/{speed:g}")
+        ops.append(f"speed x{speed:g}")
+    if args.look != "none":
+        vf += LOOK_FILTERS[args.look]
+        ops.append(f"look={args.look}")
+    if args.scale > 1:
+        vf.append(f"scale=iw/{args.scale}:ih/{args.scale}")
+        ops.append(f"scale 1/{args.scale}")
+
+    # ── audio chain ──
+    af = []
+    if has_audio:
+        if interval_expr:
+            af.append(f"aselect='{interval_expr}'")
+            af.append("asetpts=N/SR/TB")
+        if speed != 1.0:
+            af += atempo_chain(speed)
+
+    parts = []
+    if vf:
+        parts.append("[0:v:0]" + ",".join(vf) + "[v]")
+        video_map = "[v]"
+    else:
+        video_map = "0:v:0"
+
+    if has_audio:
+        if af:
+            parts.append("[0:a:0]" + ",".join(af) + "[a]")
+            audio_map = "[a]"
+        else:
+            audio_map = "0:a:0"
+        audio_extra = ["-c:a", "aac", "-b:a", "192k"]
+    else:
+        audio_map = None
+        audio_extra = []
+
+    filter_complex = ";".join(parts) if parts else None
+    if not ops:
+        ops.append("re-encode only (no ops enabled)")
+    return filter_complex, video_map, audio_map, audio_extra, ops
+
+
+def find_tidy_candidates(directory: Path, recursive: bool) -> list[Path]:
+    """Find .mp4/.mov files eligible for --tidy, skipping our own _tidy outputs."""
+    prefix = "**/" if recursive else ""
+    extensions = ("*.mp4", "*.MP4", "*.mov", "*.MOV")
+    seen: set[Path] = set()
+    candidates = []
+    for ext in extensions:
+        for f in directory.glob(f"{prefix}{ext}"):
+            if f in seen or not f.is_file():
+                continue
+            seen.add(f)
+            if f.stem.endswith(TIDY_SUFFIX) or TIDY_TMP_MARKER in f.stem:
+                continue
+            candidates.append(f)
+    return sorted(candidates)
+
+
+def tidy_file(input_path: Path, args) -> str:
+    """Auto-tidy one video into a NAME_tidy.mp4 sibling, original left untouched."""
+    out_path = input_path.with_stem(input_path.stem + TIDY_SUFFIX).with_suffix(".mp4")
+    tmp_path = input_path.with_stem(input_path.stem + TIDY_TMP_MARKER).with_suffix(".mp4")
+
+    if out_path.exists() and not args.force:
+        print(f"  [SKIP] output already exists: {out_path.name} "
+              f"(use --force to overwrite)")
+        return "skipped"
+
+    crop, keep, notes = analyze_tidy(input_path, args)
+    filter_complex, video_map, audio_map, audio_extra, ops = \
+        build_tidy_filtergraph(input_path, keep, crop, args)
+
+    cmd = [FFMPEG, "-y", "-i", str(input_path)]
+    if filter_complex:
+        cmd += ["-filter_complex", filter_complex]
+    cmd += ["-map", video_map]
+    if audio_map is not None:
+        cmd += ["-map", audio_map] + audio_extra
+    else:
+        cmd += ["-an"]
+    if args.drop_dupes:
+        # Honor mpdecimate's dropped frames as VFR gaps instead of duplicating
+        # them back in (default CFR) — keeps duration == audio, so no desync.
+        cmd += ["-fps_mode", "vfr"]
+    cmd += [
+        "-c:v", "hevc_nvenc", "-cq", str(args.cq),
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        str(tmp_path),
+    ]
+
+    input_size = input_path.stat().st_size
+    print(f"\n  Input:   {input_path.name}  ({human_size(input_size)})")
+    print(f"  Output:  {out_path.name}  (original kept in place)")
+    print(f"  Ops:     {', '.join(ops)}")
+    for note in notes:
+        print(f"  Note:    {note}")
+    print(f"  Command: {' '.join(cmd)}")
+
+    if args.dry_run:
+        print("  [DRY RUN] skipping actual tidy")
+        return "dryrun"
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"  [ERROR] ffmpeg failed:\n{result.stderr[-2000:]}")
+        if tmp_path.exists():
+            tmp_path.unlink()
+        return "error"
+    try:
+        tmp_path.replace(out_path)
+    except Exception as e:
+        print(f"  [ERROR] failed to finalize output: {e}")
+        if tmp_path.exists():
+            tmp_path.unlink()
+        return "error"
+
+    output_size = out_path.stat().st_size
+    ratio = input_size / output_size if output_size else 0
+    print(f"  Done.  {human_size(input_size)} -> {human_size(output_size)}  "
+          f"({ratio:.1f}x smaller)")
+    return "tidied"
+
+
+def run_tidy_mode(target: Path, args) -> None:
+    """--tidy: auto-massage clumsy footage into smaller/tighter _tidy.mp4 siblings."""
+    if target.is_dir():
+        candidates = find_tidy_candidates(target, args.recursive)
+    else:
+        if target.suffix.lower() not in TIDY_VIDEO_EXTS:
+            print(f"Error: --tidy supports {', '.join(TIDY_VIDEO_EXTS)}; "
+                  f"got {target.suffix}", file=sys.stderr)
+            sys.exit(1)
+        candidates = [target]
+
+    enabled = []
+    if args.cut_silence:
+        enabled.append(f"cut-silence({args.silence_thresh}dB/{args.silence_min}s)")
+    if args.drop_dupes:
+        enabled.append("drop-dupes")
+    if args.auto_crop:
+        enabled.append("auto-crop")
+    if args.speed != 1.0:
+        enabled.append(f"speed=x{args.speed:g}")
+    if args.look != "none":
+        enabled.append(f"look={args.look}")
+    if args.scale > 1:
+        enabled.append(f"scale=1/{args.scale}")
+
+    print(f"Scanning: {target}")
+    print(f"Settings: tidy mode ({', '.join(enabled) or 'no ops'}), "
+          f"cq={args.cq}, recursive={args.recursive}, force={args.force}")
+    if args.dry_run:
+        print("DRY RUN mode — nothing will be written")
+
+    if not candidates:
+        print("No tidy-able files found.")
+        return
+
+    print(f"\nFound {len(candidates)} file(s) to tidy:\n")
+    for f in candidates:
+        print(f"  {f.name}  ({human_size(f.stat().st_size)})  -> "
+              f"{f.with_stem(f.stem + TIDY_SUFFIX).with_suffix('.mp4').name}")
+
+    if not args.dry_run and not args.yes:
+        confirm = input(f"\nProceed with tidying {len(candidates)} file(s)? [y/N] ")
+        if confirm.strip().lower() != "y":
+            print("Aborted.")
+            return
+
+    print()
+    tidied = skipped = errors = 0
+    total = len(candidates)
+    for i, f in enumerate(candidates, 1):
+        pct = i / total * 100
+        print(f"[{i}/{total}  {pct:.0f}%] ── {f.name}")
+        status = tidy_file(f, args)
+        if status == "tidied":
+            tidied += 1
+        elif status == "skipped":
+            skipped += 1
+        elif status == "error":
+            errors += 1
+
+    print(f"\n{'='*50}")
+    print(f"Done. Tidied: {tidied}  Skipped: {skipped}  Errors: {errors}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Re-encode bloated MP4/MOV files with ffmpeg CUDA/HEVC."
@@ -528,6 +919,45 @@ def main():
              "shrink-only flags (--cq/--stabilize/--min-size/--old-dir)"
     )
     parser.add_argument(
+        "--tidy", action="store_true",
+        help="Auto-massage a clumsy phone clip into a smaller/tighter NAME_tidy.mp4 "
+             "sibling (original untouched). Bundles ffmpeg-only cleanup: cut dead "
+             "air, drop duplicate frames, auto-crop black bars (all on by default; "
+             "disable with --no-cut-silence/--no-drop-dupes/--no-auto-crop), plus "
+             "optional --speed and --look. No ML. Uses --cq for quality and --scale "
+             "(default 1 = keep resolution)"
+    )
+    parser.add_argument(
+        "--no-cut-silence", dest="cut_silence", action="store_false",
+        help="(--tidy) do NOT cut silent/dead-air stretches"
+    )
+    parser.add_argument(
+        "--no-drop-dupes", dest="drop_dupes", action="store_false",
+        help="(--tidy) do NOT drop near-duplicate frames (mpdecimate)"
+    )
+    parser.add_argument(
+        "--no-auto-crop", dest="auto_crop", action="store_false",
+        help="(--tidy) do NOT auto-crop black bars (cropdetect)"
+    )
+    parser.add_argument(
+        "--speed", type=float, default=1.0, metavar="X",
+        help="(--tidy) speed multiplier, e.g. 1.5 (video + audio kept in sync). "
+             "Default: 1.0 (no change)"
+    )
+    parser.add_argument(
+        "--silence-thresh", type=int, default=-30, metavar="dB",
+        help="(--tidy) silence threshold for cut-silence. Default: -30"
+    )
+    parser.add_argument(
+        "--silence-min", type=float, default=0.5, metavar="SEC",
+        help="(--tidy) minimum silence duration to cut, in seconds. Default: 0.5"
+    )
+    parser.add_argument(
+        "--look", choices=["none", "pop", "edge", "cinematic"], default="pop",
+        help="(--tidy) stylized look: pop (punchy grade, default), edge (ink/"
+             "sketch), cinematic (letterbox bars + vignette), or none"
+    )
+    parser.add_argument(
         "--dry-run", "-n", action="store_true",
         help="Show what would be done without encoding"
     )
@@ -563,12 +993,22 @@ def main():
         help=f"Directory to move originals into. Default: {DEFAULT_OLD_DIR}"
     )
     args = parser.parse_args()
-    # --scale defaults differ by mode: shrink downscales 1/4 by default, but a
-    # straight --convert keeps full resolution unless the user asks otherwise.
+
+    if args.convert and args.tidy:
+        print("Error: --convert and --tidy are separate modes; pick one",
+              file=sys.stderr)
+        sys.exit(1)
+
+    # --scale defaults differ by mode: shrink downscales 1/4 by default, but
+    # --convert and --tidy keep full resolution unless the user asks otherwise.
     if args.scale is None:
-        args.scale = 1 if args.convert else 4
+        args.scale = 1 if (args.convert or args.tidy) else 4
     if args.scale < 1:
         print("Error: --scale must be >= 1", file=sys.stderr)
+        sys.exit(1)
+
+    if args.tidy and args.speed <= 0:
+        print("Error: --speed must be > 0", file=sys.stderr)
         sys.exit(1)
 
     if args.tripod:
@@ -584,6 +1024,10 @@ def main():
 
     if args.convert:
         run_convert_mode(target, args)
+        return
+
+    if args.tidy:
+        run_tidy_mode(target, args)
         return
 
     if target.is_dir():

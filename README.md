@@ -19,7 +19,7 @@ Phone videos are often much larger than needed for storage/sharing. This script 
 ## Usage
 
 ```bash
-./reencode_videos.py <path> [--scale N] [--cq N] [--lossless] [--min-size MB] [--recursive] [--old-dir DIR] [--dry-run] [--force] [--yes] [--stabilize] [--tripod] [--smoothing N] [--keep-fov] [--convert]
+./reencode_videos.py <path> [--scale N] [--cq N] [--lossless] [--min-size MB] [--recursive] [--old-dir DIR] [--dry-run] [--force] [--yes] [--stabilize] [--tripod] [--smoothing N] [--keep-fov] [--convert] [--tidy] [--speed X] [--look L]
 ```
 
 - `<path>`: directory to scan, or a single `.mp4`/`.mov` file
@@ -37,6 +37,7 @@ Phone videos are often much larger than needed for storage/sharing. This script 
 - `--smoothing`: `vidstab` smoothing window in frames (ignored with `--tripod`). Default: `10`.
 - `--keep-fov`: when stabilizing, preserve the full field-of-view (show black borders where the warp pushes the frame off) instead of zooming/cropping in. Useful for pans where the default zoom-crop loses too much framing. Pairs well with a high `--smoothing` (e.g. `60`–`100`).
 - `--convert`: convert camera-original files into friendly siblings instead of shrinking in place. This is a separate workflow from the rest of the flags above — see [Converting camera originals](#converting-camera-originals-mxf--cr3).
+- `--tidy`: auto-massage a clumsy phone clip into a smaller, tighter sibling — cut dead air, drop duplicate frames, auto-crop black bars, optionally speed up and apply a stylized look. A separate workflow — see [Auto-tidy phone footage](#auto-tidy-phone-footage---tidy). Its sub-flags (`--speed`, `--look`, `--no-cut-silence`, `--no-drop-dupes`, `--no-auto-crop`, `--silence-thresh`, `--silence-min`) are documented there.
 
 ## Examples
 
@@ -103,6 +104,54 @@ Notes:
 - The `.CR3` path needs `exiftool` (`sudo apt install libimage-exiftool-perl`). The `.MXF` path needs only `ffmpeg`.
 - To *also* shrink the resulting `.mp4`, run the normal flow on it afterwards (e.g. `./reencode_videos.py /path/to/clip.mp4 --scale 2 --force`).
 
+## Auto-tidy phone footage (`--tidy`)
+
+`--tidy` is for the clip you shot in the heat of the moment and don't have time to hand-edit: point it at a video and it writes a smaller, tighter `NAME_tidy.mp4` **sibling** next to it (original untouched, like `--convert` — tidy cuts frames and changes timing, so it can't be undone). It's the mechanical 80% of what you'd otherwise do by hand in CapCut, applied automatically. **No neural net** — it's all ffmpeg filters.
+
+By default it bundles three safe cleanups; add `--speed` and `--look` for the rest:
+
+| Operation | Default | How | Turn off with |
+|---|---|---|---|
+| Cut dead air | **on** | `silencedetect` finds silent stretches; both video and audio keep the *same* time spans (`select`/`aselect`) so they stay locked in sync | `--no-cut-silence` |
+| Drop duplicate frames | **on** | `mpdecimate` drops near-identical/frozen frames (output is VFR so duration — and A/V sync — is preserved) | `--no-drop-dupes` |
+| Auto-crop black bars | **on** | `cropdetect` trims letterbox/pillarbox borders | `--no-auto-crop` |
+| Speed up | off (`1.0`) | `--speed 1.5` — video (`setpts`) and audio (`atempo`) sped up together | — |
+| Stylized "look" | `pop` | `--look {none,pop,edge,cinematic}` (see below) | `--look none` |
+| Drop resolution | off (`1`) | `--scale 2` also halves resolution (default keeps full res — cuts + HEVC already shrink a lot) | — |
+
+Sub-flags:
+- `--speed X`: speed multiplier, e.g. `1.5`. Video and audio stay in sync. Default `1.0` (no change).
+- `--look {none,pop,edge,cinematic}` — the artsy layer (default `pop`):
+  - `pop` — punchier contrast/saturation + a light sharpen; makes flat phone footage pop.
+  - `edge` — `edgedetect` ink/cartoon line-art. Strong, obvious stylization.
+  - `cinematic` — letterbox bars + a soft vignette.
+  - `none` — no stylization.
+- `--silence-thresh dB` (default `-30`) and `--silence-min SEC` (default `0.5`): tune what counts as "dead air" — anything quieter than the threshold for at least this long is cut.
+- Quality comes from `--cq` (default `28`, same as shrink mode); output is HEVC.
+
+```bash
+# Tidy a single clip with the defaults (cut dead air, drop dupes, auto-crop, pop look)
+./reencode_videos.py /path/to/clip.mp4 --tidy
+
+# Preview first (shows detected crop, kept spans, and the exact ffmpeg command)
+./reencode_videos.py /path/to/clip.mp4 --tidy --dry-run
+
+# Speed it up 1.5x, keep it subtle (no stylized look), and also halve the resolution
+./reencode_videos.py /path/to/clip.mp4 --tidy --speed 1.5 --look none --scale 2
+
+# Just cut the boring silent bits, leave everything else alone
+./reencode_videos.py /path/to/clip.mp4 --tidy --no-drop-dupes --no-auto-crop --look none
+
+# Batch a whole folder without prompts (its own _tidy outputs are skipped)
+./reencode_videos.py /path/to/folder --tidy --recursive --yes
+```
+
+Notes:
+- Writes `NAME_tidy.mp4` and leaves the original in place. Re-runs skip a file whose `_tidy.mp4` already exists (use `--force` to overwrite). The `_tidy.mp4` outputs are ignored when scanning a folder, so it's safe to re-run.
+- The **dead-air cut keeps audio and video locked** by selecting the same time spans in both streams (a small pad is kept around each span so words aren't clipped). If a clip has no audio track, cut-silence is skipped automatically.
+- Judge the result by eye — like stabilization, the "right" amount of trimming/look is a matter of taste. The original is always preserved.
+- **Where ML would plug in later:** everything flows from one "what's worth keeping" step (`compute_keep_intervals`). Today those spans are just the non-silent parts. A future ML highlight/boredom detector would return its own list of interesting spans with the same shape, and the rest of the pipeline wouldn't change.
+
 ## Stabilization guide
 
 `vidstab` removes high-frequency *jitter*; it cannot remove intentional motion
@@ -129,5 +178,6 @@ Notes:
 - `ffmpeg` installed at `/usr/bin/ffmpeg`
 - `ffprobe` installed at `/usr/bin/ffprobe` (ships with ffmpeg; used for the HEVC skip check)
 - ffmpeg built with `--enable-libvidstab` (only needed for `--stabilize` / `--tripod`)
+- `--tidy` needs ffmpeg ≥ 5.0 (uses `-fps_mode vfr`) but no special build flags — its filters (`mpdecimate`, `silencedetect`, `cropdetect`, `edgedetect`) ship with stock ffmpeg
 - NVIDIA GPU + drivers (for `hevc_nvenc` / `h264_nvenc`)
 - `exiftool` (only needed for `--convert` of `.CR3` files): `sudo apt install libimage-exiftool-perl`
