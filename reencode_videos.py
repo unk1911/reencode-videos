@@ -194,7 +194,7 @@ def convert_video(input_path: Path, dry_run: bool, force: bool, scale: int = 1) 
         audio_desc = "no audio"
         audio_map = None
 
-    cmd = [FFMPEG, "-y", "-hwaccel", "cuda", "-i", str(input_path)]
+    cmd = [FFMPEG, "-y", "-hwaccel", "cuda", "-i", str(input_path), *KEEP_METADATA]
     if filter_parts:
         cmd += ["-filter_complex", ";".join(filter_parts)]
     cmd += ["-map", video_map]
@@ -205,7 +205,7 @@ def convert_video(input_path: Path, dry_run: bool, force: bool, scale: int = 1) 
     cmd += [
         "-c:v", "h264_nvenc", "-preset", "p6", "-tune", "hq",
         "-rc", "vbr", "-cq", str(H264_CONVERT_CQ), "-b:v", "0",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart+use_metadata_tags",
         str(tmp_path),
     ]
 
@@ -232,6 +232,7 @@ def convert_video(input_path: Path, dry_run: bool, force: bool, scale: int = 1) 
         if tmp_path.exists():
             tmp_path.unlink()
         return "error"
+    keep_dates(input_path.stat(), out_path)
 
     output_size = out_path.stat().st_size
     print(f"  Done.  {out_path.name}  ({human_size(output_size)})")
@@ -287,6 +288,7 @@ def convert_image(input_path: Path, dry_run: bool, force: bool) -> str:
         if tmp_path.exists():
             tmp_path.unlink()
         return "error"
+    keep_dates(input_path.stat(), out_path)
 
     output_size = out_path.stat().st_size
     print(f"  Done.  {out_path.name}  ({human_size(output_size)})")
@@ -303,6 +305,48 @@ def convert_file(input_path: Path, dry_run: bool, force: bool, scale: int = 1) -
         return convert_image(input_path, dry_run, force)
     print(f"  [SKIP] not a convertible format: {input_path.name}")
     return "skipped"
+
+
+# Keep the phone's own metadata in every output: creation_time (what galleries and
+# Google Photos sort by) and the GPS location tag. Without these an output dated
+# itself to the moment it was encoded.
+KEEP_METADATA = ["-map_metadata", "0"]
+
+
+def _windows_set_dates(path: Path, mtime_ns: int) -> bool:
+    """Under WSL, set a file's Windows dates (modified AND created) through
+    PowerShell. The fallback for Windows network drives (Z: on the Synology),
+    which refuse utime from WSL with EPERM but take it from Windows."""
+    try:
+        win = subprocess.run(["wslpath", "-w", str(path)], capture_output=True,
+                             text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    filetime = mtime_ns // 100 + 116444736000000000  # 1601-based, 100 ns ticks
+    script = ("$f = Get-Item -LiteralPath '{}'; "
+              "$t = [DateTime]::FromFileTimeUtc({}); "
+              "$f.LastWriteTimeUtc = $t; $f.CreationTimeUtc = $t"
+              ).format(win.replace("'", "''"), filetime)
+    try:
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", script],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and not r.stderr.strip()
+
+
+def keep_dates(src_stat: os.stat_result, *paths: Path) -> None:
+    """Give each path the source file's modified time. Best-effort: not worth
+    failing an encode for. On a Windows network drive under WSL, utime is refused,
+    so Windows sets it instead (and 'Date created' with it)."""
+    for p in paths:
+        try:
+            os.utime(p, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+            continue
+        except OSError as e:
+            err = e
+        if not _windows_set_dates(p, src_stat.st_mtime_ns):
+            print(f"  [WARN] could not keep the file date on {p.name}: {err}")
 
 
 def reencode(input_path: Path, scan_dir: Path, old_base: Path, scale: int, cq: int,
@@ -366,6 +410,7 @@ def reencode(input_path: Path, scan_dir: Path, old_base: Path, scale: int, cq: i
         FFMPEG, "-y", "-hwaccel", "cuda",
         "-i", str(input_path),
         "-vf", vf,
+        *KEEP_METADATA,
         "-c:v", "hevc_nvenc",
     ]
     if lossless:
@@ -376,7 +421,7 @@ def reencode(input_path: Path, scan_dir: Path, old_base: Path, scale: int, cq: i
         encode_cmd += ["-tune", "lossless"]
     else:
         encode_cmd += ["-cq", str(cq)]
-    encode_cmd += ["-c:a", "aac", str(tmp_path)]
+    encode_cmd += ["-c:a", "aac", "-movflags", "use_metadata_tags", str(tmp_path)]
 
     def cleanup():
         if tmp_path.exists():
@@ -422,6 +467,10 @@ def reencode(input_path: Path, scan_dir: Path, old_base: Path, scale: int, cq: i
     if trf_path and trf_path.exists():
         trf_path.unlink()
 
+    # The date to keep: the true original's. With a backup already in old_base the
+    # file in place is a prior re-encode, whose date may already be wrong.
+    orig_stat = (old_path if backup_exists else input_path).stat()
+
     if backup_exists:
         # The true original is already safe in old_base; the file in place is a
         # prior re-encode. Replace it with the new encode and leave the backup
@@ -458,6 +507,10 @@ def reencode(input_path: Path, scan_dir: Path, old_base: Path, scale: int, cq: i
                 except Exception as rollback_err:
                     print(f"  [ERROR] rollback failed: {rollback_err}")
             return "error"
+
+    # The re-encode and the backup both carry the original's date (the backup was
+    # moved with copyfile, which also drops it).
+    keep_dates(orig_stat, input_path, old_path)
 
     output_size = input_path.stat().st_size
     ratio = input_size / output_size if output_size else 0
@@ -765,7 +818,7 @@ def tidy_file(input_path: Path, args) -> str:
     filter_complex, video_map, audio_map, audio_extra, ops = \
         build_tidy_filtergraph(input_path, keep, crop, args)
 
-    cmd = [FFMPEG, "-y", "-i", str(input_path)]
+    cmd = [FFMPEG, "-y", "-i", str(input_path), *KEEP_METADATA]
     if filter_complex:
         cmd += ["-filter_complex", filter_complex]
     cmd += ["-map", video_map]
@@ -779,7 +832,7 @@ def tidy_file(input_path: Path, args) -> str:
         cmd += ["-fps_mode", "vfr"]
     cmd += [
         "-c:v", "hevc_nvenc", "-cq", str(args.cq),
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart+use_metadata_tags",
         str(tmp_path),
     ]
 
@@ -808,6 +861,7 @@ def tidy_file(input_path: Path, args) -> str:
         if tmp_path.exists():
             tmp_path.unlink()
         return "error"
+    keep_dates(input_path.stat(), out_path)
 
     output_size = out_path.stat().st_size
     ratio = input_size / output_size if output_size else 0

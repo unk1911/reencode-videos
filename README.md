@@ -7,6 +7,10 @@ It uses `ffmpeg` with NVIDIA NVENC (`hevc_nvenc`) to:
 - re-encode to HEVC,
 - optionally stabilize shaky footage (2-pass `vidstab`),
 - keep a backup of the original in a separate `old` directory.
+- keep the original's dates: the video's own metadata (creation time, which galleries and
+  Google Photos sort by, and the phone's GPS location tag) and the file's modified date.
+  On a Windows network drive under WSL (e.g. `Z:` on a NAS), where Linux can't set file
+  dates, it sets them through PowerShell, so Windows' "Date created" matches too.
 
 Re-runs are safe: before encoding, the tool probes each file with `ffprobe` and skips
 anything already encoded as HEVC, so running the same command twice won't re-compress
